@@ -5,7 +5,7 @@
   "main": "index.js",
   "type": "module",
   "scripts": {
-    "start": "node dist/index.js",
+    "start": "tsx src/index.ts",
     "build": "tsc",
     "with-env": "dotenvx run -f .env --"
   },
@@ -15,12 +15,13 @@
   "devDependencies": {
     "@dotenvx/dotenvx": "^1.28.0",
     "@types/node": "^25.0.3",
+    "tsx": "^4.21.0",
     "typescript": "^5.7.2"
   },
   "dependencies": {
+    "@langchain/community": "^1.1.23",
     "@langchain/core": "^1.1.32",
     "@langchain/openai": "^1.2.13",
-    "@langchain/community": "^1.1.23",
     "@types/yargs": "^17.0.33",
     "axios": "^1.13.5",
     "handlebars": "^4.7.8",

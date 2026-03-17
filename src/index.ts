@@ -3,7 +3,7 @@ import { BaseCallbackHandler } from '@langchain/core/callbacks/base'
 import { ContentBlock, trimMessages, HumanMessage, BaseMessage, AIMessage, ToolMessage } from '@langchain/core/messages'
 import { ChatOpenAI } from '@langchain/openai'
 import Handlebars from 'handlebars'
-import { createAgent, createMiddleware, ReactAgent } from 'langchain'
+import { createAgent, createMiddleware, MiddlewareError, ReactAgent } from 'langchain'
 import fs from 'node:fs/promises'
 import * as readline from 'node:readline'
 import yargs from 'yargs'
@@ -100,37 +100,80 @@ let bot: BotDefinition = {
   initialPromptTemplate: '{{input}}'
 }
 
-const AgentState = new StateSchema({
-  messages: MessagesValue,
-  pendingToolCalls: z.array(z.object({
-    id: z.string(),
-    name: z.string(),
-    args: z.record(z.string(), z.any()),
-    message: z.string(),
-  })).default([]),
-})
+type ToolApprovalAdditionalKwargs = {
+  toolCallId: string,
+  toolName: string,
+  toolArgs: Record<string, any>,
+  approvalMessage: string,
+}
+
+class ToolApprovalMessage extends ToolMessage {
+  constructor(
+    toolCallId: string,
+    toolName: string,
+    toolArgs: Record<string, any>,
+    approvalMessage: string) {
+
+    super({
+      tool_call_id: toolCallId,
+      status: 'error',
+      content: 'Pending Approval',
+      name: toolName,
+      additional_kwargs: {
+        toolCallId,
+        toolName,
+        toolArgs,
+        approvalMessage,
+      }
+    })
+  }
+}
+
+class PendingApprovalsException extends Error {
+  constructor(public readonly messages: BaseMessage[]) {
+    super('Tool approvals pending')
+  }
+}
+
+function toMessageString(msg: BaseMessage): string {
+  switch (msg.type) {
+    case 'human':
+      return `>>> Human: ${contentToString(msg.content)}`
+    case 'ai':
+      return `<<< Bot: ${contentToString(msg.content)}`
+    case 'tool':
+      return `   ==> Tool: ${msg.name}() -> ${contentToString(msg.content)}`
+    default:
+      return `??? ${msg.constructor.name}: contentToString(msg.content)`
+  }
+}
+
+function isToolApprovalMessage(msg: BaseMessage): boolean {
+  return msg instanceof ToolApprovalMessage ||
+    Array.isArray(msg.id) && msg.id.slice(-1)[0] === 'ToolApprovalMessage'
+}
 
 let toolApprovalMiddleware = createMiddleware({
   name: 'toolApprovalMiddleware',
-  stateSchema: AgentState,
+  wrapModelCall: async (request, handler) => {
+    console.log(`Invoking Model with Messages:\n${request.messages.map(msg => toMessageString(msg)).join('\n')}`)
+    if (request.messages.some(msg => isToolApprovalMessage(msg))) {
+      throw new PendingApprovalsException(request.messages)
+    }
+    return await handler(request)
+  },
   wrapToolCall: async (request, handler) => {
     try {
       return await handler(request)
     } catch (err) {
       if (err instanceof ApprovalException) {
-        return new Command({
-          update: {
-            pendingToolCalls: [
-              ...request.state.pendingToolCalls,
-              {
-                id: request.toolCall.id!,
-                name: request.toolCall.name,
-                args: request.toolCall.args,
-                message: err.message,
-              }
-            ]
-          }
-        })
+        console.log(`Returning ToolApprovalMessage for approval exception: ${err.message}`)
+        return new ToolApprovalMessage(
+          request.toolCall.id!,
+          request.toolCall.name,
+          request.toolCall.args,
+          err.message
+        )
       } else {
         return new ToolMessage({
           tool_call_id: request.toolCall.id!,
@@ -150,7 +193,6 @@ let agent = createAgent({
   model: llm,
   tools: [calculator, readFileTool],
   systemPrompt: bot.systemMessage,
-  stateSchema: AgentState,
   middleware: [toolApprovalMiddleware],
 })
 
@@ -276,7 +318,6 @@ term.on('line', async (input) => {
           initialPromptTemplate: Handlebars.compile(bot.initialPromptTemplate)
         }
         agent = createAgent({
-          stateSchema: AgentState,
           model: llm,
           tools: [calculator, readFileTool],
           systemPrompt: bot.systemMessage,
@@ -344,45 +385,63 @@ term.on('line', async (input) => {
 
 async function invokeAgentWithToolApprovalHandling(messages: BaseMessage[]): Promise<{ messages: BaseMessage[] }> {
   let localMessages = [...messages]
-  while (true) {
+  while (true) { // TODO: should we limit the number of iterations?
     // Invoke the agent to generate new output with streaming
-    const res = await agent.invoke(
-      { messages: localMessages },
-      { callbacks: [streamingHandler] }
-    )
+    try {
+      const res = await agent.invoke(
+        { messages: localMessages },
+        { callbacks: [streamingHandler] }
+      )
 
-    if (res.pendingToolCalls.length > 0) {
-      for (const toolCall of res.pendingToolCalls) {
-        await new Promise<void>((resolve) => {
-          term.question(toolCall.message + '\nApprove? (y[es]/n[o]) ', async (answer) => {
-            answer = answer.trim().toLowerCase()
-            if (answer === 'y' || answer === 'yes') {
-              let tool = approvalToolsByName[toolCall.name]
-              if (tool) {
-                const approvedTool = tool.withApproval()
-                const result = await approvedTool.invoke(toolCall.args)
-                localMessages.push(new ToolMessage({
-                  status: 'success',
-                  tool_call_id: toolCall.id!,
-                  content: result
-                }))
-              }
-            } else {
-              localMessages.push(new ToolMessage({
-                status: 'error',
-                tool_call_id: toolCall.id!,
-                content: toolCall.message,
-              }))
-            }
-            resolve()
-          })
-        })
+      return { messages: res.messages }
+    } catch (err) {
+      if (err instanceof MiddlewareError && err.cause) {
+        err = err.cause
       }
-
-      continue
+      if (err instanceof PendingApprovalsException) {
+        console.log('Pending approvals found, asking user for approval')
+        localMessages = [...err.messages]
+        for (let i = 0; i < localMessages.length; i++) {
+          const message = localMessages[i]
+          if (isToolApprovalMessage(message)) {
+            const {
+              approvalMessage,
+              toolName,
+              toolArgs,
+              toolCallId,
+            } = message.additional_kwargs as ToolApprovalAdditionalKwargs
+            // This step could be done in an asynchronous way. The state of the Agent is just the message list and the pending approvals. The UI/API could handle approvals and then resume.
+            await new Promise<void>((resolve) => {
+              term.question(approvalMessage + '\nApprove? (y[es]/n[o]) ', async (answer) => {
+                answer = answer.trim().toLowerCase()
+                if (answer === 'y' || answer === 'yes') {
+                  let tool = approvalToolsByName[toolName]
+                  if (tool) {
+                    const approvedTool = tool.withApproval()
+                    const result = await approvedTool.invoke(toolArgs)
+                    localMessages.splice(i, 1, new ToolMessage({
+                      status: 'success',
+                      tool_call_id: toolCallId,
+                      content: result
+                    }))
+                  }
+                } else {
+                  localMessages.splice(i, 1, new ToolMessage({
+                    status: 'error',
+                    tool_call_id: toolCallId,
+                    content: `${approvalMessage}. Tool invocation denied by user.`,
+                  }))
+                }
+                resolve()
+              })
+            })
+          }
+        }
+      } else {
+        throw err
+      }
     }
 
-    return { messages: res.messages }
   }
 }
 
