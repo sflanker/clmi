@@ -3,12 +3,19 @@ import { BaseCallbackHandler } from '@langchain/core/callbacks/base'
 import { ContentBlock, trimMessages, HumanMessage, BaseMessage, AIMessage, ToolMessage } from '@langchain/core/messages'
 import { ChatOpenAI } from '@langchain/openai'
 import Handlebars from 'handlebars'
-import { createAgent } from 'langchain'
+import { createAgent, createMiddleware, ReactAgent } from 'langchain'
 import fs from 'node:fs/promises'
 import * as readline from 'node:readline'
 import yargs from 'yargs'
 import { hideBin } from 'yargs/helpers'
-import z from 'zod'
+import { z } from 'zod'
+import { Tool, ToolRunnableConfig } from '@langchain/core/tools'
+import { CallbackManagerForToolRun } from '@langchain/core/callbacks/manager'
+import { Command, interrupt, MessagesValue, StateSchema } from '@langchain/langgraph'
+// import { Serialized } from 'langchain/load/serializable'
+
+// const zodString = z.string()
+// type StringInputToolSchema = z.infer<typeof zodString>
 
 /**
  * Custom callback handler that streams tokens to stdout as they arrive
@@ -34,6 +41,45 @@ const llm = new ChatOpenAI({
 
 const calculator = new Calculator()
 
+interface ApprovalTool<out T> {
+  withApproval(): T
+}
+
+class ReadFileTool extends Tool implements ApprovalTool<ReadFileTool> {
+  readonly name = 'readFile'
+  readonly description = 'Call this tool with a filename or relative path when the user asks a question about the contents of a specific file.'
+
+  constructor(private readonly hasApproval: boolean = false) {
+    super()
+  }
+
+  withApproval(): ReadFileTool {
+    return new ReadFileTool(true)
+  }
+
+  protected async _call(
+    arg: string,
+    _runManager: CallbackManagerForToolRun | undefined,
+    _parentConfig: ToolRunnableConfig | undefined): Promise<any> {
+
+    if (!this.hasApproval) {
+      throw new ApprovalException(
+        `User approval is required to read the file: ${arg}`
+      )
+    }
+
+    return await fs.readFile(arg, 'utf-8')
+  }
+}
+
+class ApprovalException extends Error {
+  constructor(message: string) {
+    super(message)
+  }
+}
+
+const readFileTool = new ReadFileTool()
+
 type BotDefinition = {
   systemMessage: string,
   initialPromptTemplate: string,
@@ -54,10 +100,58 @@ let bot: BotDefinition = {
   initialPromptTemplate: '{{input}}'
 }
 
+const AgentState = new StateSchema({
+  messages: MessagesValue,
+  pendingToolCalls: z.array(z.object({
+    id: z.string(),
+    name: z.string(),
+    args: z.record(z.string(), z.any()),
+    message: z.string(),
+  })).default([]),
+})
+
+let toolApprovalMiddleware = createMiddleware({
+  name: 'toolApprovalMiddleware',
+  stateSchema: AgentState,
+  wrapToolCall: async (request, handler) => {
+    try {
+      return await handler(request)
+    } catch (err) {
+      if (err instanceof ApprovalException) {
+        return new Command({
+          update: {
+            pendingToolCalls: [
+              ...request.state.pendingToolCalls,
+              {
+                id: request.toolCall.id!,
+                name: request.toolCall.name,
+                args: request.toolCall.args,
+                message: err.message,
+              }
+            ]
+          }
+        })
+      } else {
+        return new ToolMessage({
+          tool_call_id: request.toolCall.id!,
+          status: 'error',
+          content: err instanceof Error ? err.message : String(err),
+        })
+      }
+    }
+  }
+})
+
+const approvalToolsByName: Record<string, ApprovalTool<Tool>> = {
+  [readFileTool.name]: readFileTool,
+}
+
 let agent = createAgent({
   model: llm,
-  tools: [calculator],
+  tools: [calculator, readFileTool],
   systemPrompt: bot.systemMessage,
+  stateSchema: AgentState,
+  middleware: [toolApprovalMiddleware],
 })
 
 /*
@@ -182,9 +276,11 @@ term.on('line', async (input) => {
           initialPromptTemplate: Handlebars.compile(bot.initialPromptTemplate)
         }
         agent = createAgent({
+          stateSchema: AgentState,
           model: llm,
-          tools: [calculator],
+          tools: [calculator, readFileTool],
           systemPrompt: bot.systemMessage,
+          middleware: [toolApprovalMiddleware],
         })
         conversation = []
         console.info(`Loaded bot definition from file: ${input.trim().split(' ')[1]}`)
@@ -225,10 +321,7 @@ term.on('line', async (input) => {
     }
 
     // Invoke the agent to generate new output with streaming
-    const res = await agent.invoke(
-      { messages },
-      { callbacks: [streamingHandler] }
-    )
+    const res = await invokeAgentWithToolApprovalHandling(messages)
 
     // Write a newline after streaming completes
     process.stdout.write('\n\n')
@@ -237,7 +330,7 @@ term.on('line', async (input) => {
     // Find messages that are new (after our input messages)
     const inputMessageCount = messages.length
     const newMessages = res.messages.slice(inputMessageCount)
-    
+
     // Add all new messages (tool calls, tool results, final response) to conversation
     conversation.push(...newMessages)
 
@@ -248,5 +341,71 @@ term.on('line', async (input) => {
     process.exit(1)
   }
 })
+
+async function invokeAgentWithToolApprovalHandling(messages: BaseMessage[]): Promise<{ messages: BaseMessage[] }> {
+  let localMessages = [...messages]
+  while (true) {
+    // Invoke the agent to generate new output with streaming
+    const res = await agent.invoke(
+      { messages: localMessages },
+      { callbacks: [streamingHandler] }
+    )
+
+    if (res.pendingToolCalls.length > 0) {
+      for (const toolCall of res.pendingToolCalls) {
+        await new Promise<void>((resolve) => {
+          term.question(toolCall.message + '\nApprove? (y[es]/n[o]) ', async (answer) => {
+            answer = answer.trim().toLowerCase()
+            if (answer === 'y' || answer === 'yes') {
+              let tool = approvalToolsByName[toolCall.name]
+              if (tool) {
+                const approvedTool = tool.withApproval()
+                const result = await approvedTool.invoke(toolCall.args)
+                localMessages.push(new ToolMessage({
+                  status: 'success',
+                  tool_call_id: toolCall.id!,
+                  content: result
+                }))
+              }
+            } else {
+              localMessages.push(new ToolMessage({
+                status: 'error',
+                tool_call_id: toolCall.id!,
+                content: toolCall.message,
+              }))
+            }
+            resolve()
+          })
+        })
+      }
+
+      continue
+    }
+
+    return { messages: res.messages }
+  }
+}
+
+/*
+class ToolCallInterceptor extends BaseCallbackHandler {
+  name = 'ToolCallInterceptor'
+
+  handleToolStart(
+    tool: Serialized,
+    input: string,
+    runId: string,
+    parentRunId?: string,
+    tags?: string[],
+    metadata?: Record<string, unknown>,
+    runName?: string,
+    toolCallId?: string) {
+
+  }
+
+  handleToolError(err: any, runId: string, parentRunId?: string, tags?: string[]) {
+    
+  }
+}
+  */
 
 term.prompt()

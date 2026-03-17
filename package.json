@@ -18,14 +18,17 @@
     "typescript": "^5.7.2"
   },
   "dependencies": {
-    "@langchain/core": "^1.1.28",
-    "@langchain/openai": "^1.2.10",
-    "@langchain/community": "^1.1.19",
+    "@langchain/core": "^1.1.32",
+    "@langchain/openai": "^1.2.13",
+    "@langchain/community": "^1.1.23",
     "@types/yargs": "^17.0.33",
     "axios": "^1.13.5",
     "handlebars": "^4.7.8",
-    "langchain": "^1.2.27",
+    "langchain": "^1.2.32",
     "yargs": "^17.7.2",
-    "zod": "^3.24.1"
+    "zod": "4.3.6"
+  },
+  "overrides": {
+    "zod": "4.3.6"
   }
 }
